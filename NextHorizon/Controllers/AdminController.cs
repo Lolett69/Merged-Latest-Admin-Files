@@ -3907,7 +3907,8 @@ public async Task<IActionResult> UpdateSellerInfo([FromBody] UpdateSellerInfoReq
                 using (var cmd = new SqlCommand(@"
                     SELECT Id, UserType, Category, Question, CreatedAt 
                     FROM SupportFAQs 
-                    WHERE Status = 'Waiting' 
+                    WHERE Status = 'Active'
+                    AND AgentId IS NULL
                     ORDER BY CreatedAt ASC", connection))
                 {
                     using (var reader = await cmd.ExecuteReaderAsync())
@@ -3998,7 +3999,8 @@ public async Task<IActionResult> UpdateSellerInfo([FromBody] UpdateSellerInfoReq
                 using (var cmd = new SqlCommand(@"
                     SELECT Id, UserType, Category, CreatedAt 
                     FROM SupportFAQs 
-                    WHERE Status = 'Waiting' 
+                    WHERE Status = 'Active'
+                    AND AgentId IS NULL
                     ORDER BY CreatedAt ASC", connection))
                 {
                     using (var reader = await cmd.ExecuteReaderAsync())
@@ -4039,80 +4041,75 @@ public async Task<IActionResult> UpdateSellerInfo([FromBody] UpdateSellerInfoReq
             using (var connection = new SqlConnection(_connectionString))
             {
                 await connection.OpenAsync();
+                await EnsureChatSlotRowsAsync(connection, null);
 
-                var activeAgents = new Dictionary<string, List<AgentSlot>>();
+                var activeByAgentId = new Dictionary<int, List<AgentSlot>>();
 
-                // First query - get active conversations
-                // Using only columns confirmed in your Agents table screenshot
                 using (var cmd = new SqlCommand(@"
-            SELECT AgentName, ConversationID, ClientName, Category, ChatStatus
-            FROM Agents 
-            WHERE ChatStatus = 'Active'
-            AND ConversationID IS NOT NULL", connection))
+                    SELECT COALESCE(AgentID, UserID) AS AgentId, AgentName, ConversationID, ClientName, Category, ISNULL(ChatSlot, 1) AS ChatSlot
+                    FROM Agents
+                    WHERE ChatStatus = 'Active'
+                    AND ConversationID IS NOT NULL
+                    AND COALESCE(AgentID, UserID) IS NOT NULL", connection))
                 {
                     using (var reader = await cmd.ExecuteReaderAsync())
                     {
                         while (await reader.ReadAsync())
                         {
-                            var agentName = reader.GetString(reader.GetOrdinal("AgentName"));
-                            var slot = new AgentSlot
+                            var agentId = reader.GetInt32(reader.GetOrdinal("AgentId"));
+                            var slotNum = reader.IsDBNull(reader.GetOrdinal("ChatSlot")) ? 1 : reader.GetInt32(reader.GetOrdinal("ChatSlot"));
+
+                            if (!activeByAgentId.ContainsKey(agentId))
+                                activeByAgentId[agentId] = new List<AgentSlot>();
+
+                            activeByAgentId[agentId].Add(new AgentSlot
                             {
                                 ConversationId = reader.IsDBNull(reader.GetOrdinal("ConversationID")) ? 0 : Convert.ToInt32(reader["ConversationID"]),
                                 ClientName = reader.IsDBNull(reader.GetOrdinal("ClientName")) ? "" : reader.GetString(reader.GetOrdinal("ClientName")),
                                 Category = reader.IsDBNull(reader.GetOrdinal("Category")) ? "General" : reader.GetString(reader.GetOrdinal("Category")),
-                                SlotNumber = 1 // default since ChatSlot is split into ChatSlot1/2/3
-                            };
-
-                            if (!activeAgents.ContainsKey(agentName))
-                                activeAgents[agentName] = new List<AgentSlot>();
-
-                            activeAgents[agentName].Add(slot);
+                                SlotNumber = Math.Clamp(slotNum, 1, 3)
+                            });
                         }
                     }
                 }
 
-                // Second query - get distinct agents using only confirmed columns
                 using (var cmd = new SqlCommand(@"
-            SELECT DISTINCT AgentName, AgentStatus, UserID
-            FROM Agents 
-            WHERE AgentName IS NOT NULL
-            AND UserID IS NOT NULL", connection))
+                    SELECT
+                        u.user_id AS AgentId,
+                        COALESCE(NULLIF(latest.AgentName, ''), u.email) AS AgentName,
+                        LOWER(COALESCE(latest.AgentStatus, 'available')) AS RawStatus
+                    FROM Users u
+                    OUTER APPLY (
+                        SELECT TOP 1 a.AgentName, a.AgentStatus
+                        FROM Agents a
+                        WHERE COALESCE(a.AgentID, a.UserID) = u.user_id
+                        ORDER BY a.ChatID DESC
+                    ) latest
+                    WHERE u.user_type = 'Support Agent'
+                    ORDER BY u.user_id", connection))
                 {
                     using (var reader = await cmd.ExecuteReaderAsync())
                     {
                         while (await reader.ReadAsync())
                         {
+                            var agentId = reader.GetInt32(reader.GetOrdinal("AgentId"));
                             var name = reader.GetString(reader.GetOrdinal("AgentName"));
-                            var rawStatus = reader.IsDBNull(reader.GetOrdinal("AgentStatus"))
-                                            ? "available"
-                                            : reader.GetString(reader.GetOrdinal("AgentStatus"));
+                            var rawStatus = reader.IsDBNull(reader.GetOrdinal("RawStatus")) ? "available" : reader.GetString(reader.GetOrdinal("RawStatus"));
 
-                            var mappedStatus = rawStatus.ToLower() switch
-                            {
-                                "available" => "online",
-                                "busy" => "busy",
-                                "away" => "away",
-                                "offline" => "offline",
-                                _ => "online"
-                            };
+                            var slots = activeByAgentId.ContainsKey(agentId)
+                                ? activeByAgentId[agentId].OrderBy(s => s.SlotNumber).ToList()
+                                : new List<AgentSlot>();
 
                             var initials = string.Concat(
                                 name.Split(' ', StringSplitOptions.RemoveEmptyEntries)
                                     .Take(2)
                                     .Select(w => char.ToUpper(w[0]).ToString()));
 
-                            // Skip duplicate agent names
-                            if (agents.Any(a => a.Name == name)) continue;
-
-                            var slots = activeAgents.ContainsKey(name)
-                                        ? activeAgents[name]
-                                        : new List<AgentSlot>();
-
                             agents.Add(new AgentStatusViewModel
                             {
                                 Name = name,
-                                Initials = initials,
-                                Status = mappedStatus,
+                                Initials = string.IsNullOrWhiteSpace(initials) ? "AG" : initials,
+                                Status = MapAgentStatusToUi(rawStatus),
                                 ActiveSessions = slots.Count,
                                 MaxSessions = 3,
                                 Slots = slots
@@ -4130,50 +4127,22 @@ public async Task<IActionResult> UpdateSellerInfo([FromBody] UpdateSellerInfoReq
         [HttpGet]
         public async Task<IActionResult> GetAgentStatus()
         {
-            var agents = new List<object>();
-            
-            using (var connection = new SqlConnection(_connectionString))
+            var models = await BuildAgentViewModels();
+            return Json(models.Select(a => new
             {
-                await connection.OpenAsync();
-                using (var cmd = new SqlCommand(@"
-                    SELECT DISTINCT AgentName, AgentStatus 
-                    FROM Agents 
-                    WHERE AgentName IS NOT NULL", connection))
+                name = a.Name,
+                initials = a.Initials,
+                status = a.Status,
+                sessions = a.ActiveSessions,
+                max = a.MaxSessions,
+                slots = a.Slots.Select(sl => new
                 {
-                    using (var reader = await cmd.ExecuteReaderAsync())
-                    {
-                        while (await reader.ReadAsync())
-                        {
-                            var name = reader.GetString(reader.GetOrdinal("AgentName"));
-                            var rawStatus = reader.IsDBNull(reader.GetOrdinal("AgentStatus")) ? "available" : reader.GetString(reader.GetOrdinal("AgentStatus"));
-                            var mappedStatus = rawStatus.ToLower() switch
-                            {
-                                "available" => "online",
-                                "busy" => "busy",
-                                "away" => "away",
-                                "offline" => "offline",
-                                _ => "online"
-                            };
-                            
-                            var initials = string.Concat(name.Split(' ', StringSplitOptions.RemoveEmptyEntries)
-                                .Take(2)
-                                .Select(w => char.ToUpper(w[0]).ToString()));
-                            
-                            agents.Add(new
-                            {
-                                name = name,
-                                initials = initials,
-                                status = mappedStatus,
-                                sessions = 0,
-                                max = 3,
-                                slots = new List<object>()
-                            });
-                        }
-                    }
-                }
-            }
-            
-            return Json(agents);
+                    convId = sl.ConversationId,
+                    client = sl.ClientName,
+                    cat = sl.Category,
+                    slotNum = sl.SlotNumber
+                })
+            }));
         }
 
         // ═══════════════════════════════════════════════════════════════════
@@ -4187,18 +4156,46 @@ public async Task<IActionResult> UpdateSellerInfo([FromBody] UpdateSellerInfoReq
             using (var connection = new SqlConnection(_connectionString))
             {
                 await connection.OpenAsync();
+                await EnsureChatSlotRowsAsync(connection, null);
                 using (var cmd = new SqlCommand(@"
-                    SELECT DISTINCT AgentName, AgentStatus, COALESCE(AgentID, UserID) AS AgentID 
-                    FROM Agents 
-                    WHERE AgentName IS NOT NULL
-                    AND COALESCE(AgentID, UserID) IS NOT NULL
-                    AND (AgentStatus = 'available' OR AgentStatus = 'online')
-                    AND EXISTS (
-                        SELECT 1
-                        FROM users u
-                        WHERE u.user_id = COALESCE(Agents.AgentID, Agents.UserID)
-                        AND u.user_type = 'Support Agent'
-                    )", connection))
+                    WITH AgentLoad AS (
+                        SELECT
+                            u.user_id AS AgentID,
+                            COALESCE(NULLIF(latest.AgentName, ''), u.email) AS AgentName,
+                            LOWER(COALESCE(latest.AgentStatus, 'available')) AS AgentStatus,
+                            ISNULL(activeCnt.ActiveSessions, 0) AS ActiveSessions,
+                            ISNULL(lastOcc.LastAssignedAt, CAST('19000101' AS datetime2)) AS LastAssignedAt
+                        FROM Users u
+                        OUTER APPLY (
+                            SELECT TOP 1 a.AgentName, a.AgentStatus
+                            FROM Agents a
+                            WHERE COALESCE(a.AgentID, a.UserID) = u.user_id
+                            ORDER BY a.ChatID DESC
+                        ) latest
+                        OUTER APPLY (
+                            SELECT COUNT(1) AS ActiveSessions
+                            FROM Agents a
+                            WHERE COALESCE(a.AgentID, a.UserID) = u.user_id
+                            AND a.ChatStatus = 'Active'
+                            AND a.ConversationID IS NOT NULL
+                        ) activeCnt
+                        OUTER APPLY (
+                            SELECT MAX(s.LastUpdatedAt) AS LastAssignedAt
+                            FROM (
+                                SELECT LastUpdatedAt FROM ChatSlot_1 WHERE AgentId = u.user_id AND AgentStatus = 'Occupied'
+                                UNION ALL
+                                SELECT LastUpdatedAt FROM ChatSlot_2 WHERE AgentId = u.user_id AND AgentStatus = 'Occupied'
+                                UNION ALL
+                                SELECT LastUpdatedAt FROM ChatSlot_3 WHERE AgentId = u.user_id AND AgentStatus = 'Occupied'
+                            ) s
+                        ) lastOcc
+                        WHERE u.user_type = 'Support Agent'
+                    )
+                    SELECT AgentID, AgentName, AgentStatus, ActiveSessions
+                    FROM AgentLoad
+                    WHERE AgentStatus IN ('available', 'online')
+                    AND ActiveSessions < 3
+                    ORDER BY ActiveSessions ASC, LastAssignedAt ASC, AgentID ASC", connection))
                 {
                     using (var reader = await cmd.ExecuteReaderAsync())
                     {
@@ -4207,15 +4204,16 @@ public async Task<IActionResult> UpdateSellerInfo([FromBody] UpdateSellerInfoReq
                             var name = reader.GetString(reader.GetOrdinal("AgentName"));
                             var rawStatus = reader.IsDBNull(reader.GetOrdinal("AgentStatus")) ? "available" : reader.GetString(reader.GetOrdinal("AgentStatus"));
                             var agentId = reader.GetInt32(reader.GetOrdinal("AgentID"));
+                            var activeSessions = reader.GetInt32(reader.GetOrdinal("ActiveSessions"));
                             
                             agents.Add(new
                             {
                                 id = agentId,
                                 name = name,
-                                activeSessions = 0,
+                                activeSessions = activeSessions,
                                 maxSessions = 3,
                                 status = rawStatus,
-                                hasSlot = rawStatus != "offline"
+                                hasSlot = activeSessions < 3
                             });
                         }
                     }
@@ -4231,76 +4229,26 @@ public async Task<IActionResult> UpdateSellerInfo([FromBody] UpdateSellerInfoReq
         [HttpPost]
         public async Task<IActionResult> QueueAssign([FromBody] AssignSessionRequest model)
         {
-            if (model == null || model.SessionId <= 0 || model.AgentId <= 0 || string.IsNullOrWhiteSpace(model.AgentName))
+            if (model == null || model.SessionId <= 0 || model.AgentId <= 0)
                 return BadRequest(new { success = false, message = "Invalid request." });
 
             using (var connection = new SqlConnection(_connectionString))
             {
                 await connection.OpenAsync();
 
-                using (var cmd = new SqlCommand(@"
-                    SELECT COUNT(1)
-                    FROM users
-                    WHERE user_id = @UserId
-                    AND user_type = 'Support Agent'", connection))
-                {
-                    cmd.Parameters.AddWithValue("@UserId", model.AgentId);
-                    var supportAgentCount = Convert.ToInt32(await cmd.ExecuteScalarAsync());
-                    if (supportAgentCount <= 0)
-                        return Json(new { success = false, message = "Selected support agent was not found." });
-                }
+                var result = await AssignSessionAsync(connection, model.SessionId, model.AgentId, model.AgentName, autoSelectAgent: false);
+                if (!result.Success)
+                    return Json(new { success = false, message = result.Message });
 
-                using (var cmd = new SqlCommand(@"
-                    UPDATE SupportFAQs
-                    SET Status = 'Active', StartTime = GETDATE(), AgentId = @AgentId
-                    WHERE Id = @Id", connection))
+                return Json(new
                 {
-                    cmd.Parameters.AddWithValue("@AgentId", model.AgentId);
-                    cmd.Parameters.AddWithValue("@Id", model.SessionId);
-                    await cmd.ExecuteNonQueryAsync();
-                }
-                
-                // Get session details
-                string clientName = "";
-                string category = "";
-                string previewQ = "";
-                
-                using (var cmd = new SqlCommand(@"
-                    SELECT UserType, Category, Question 
-                    FROM SupportFAQs 
-                    WHERE Id = @Id", connection))
-                {
-                    cmd.Parameters.AddWithValue("@Id", model.SessionId);
-                    using (var reader = await cmd.ExecuteReaderAsync())
-                    {
-                        if (await reader.ReadAsync())
-                        {
-                            var isSeller = (reader["UserType"]?.ToString() ?? "").Equals("Seller", StringComparison.OrdinalIgnoreCase);
-                            clientName = (isSeller ? "Seller #" : "Customer #") + model.SessionId;
-                            category = reader.IsDBNull(reader.GetOrdinal("Category")) ? "General" : reader.GetString(reader.GetOrdinal("Category"));
-                            previewQ = reader.IsDBNull(reader.GetOrdinal("Question")) ? "" : reader.GetString(reader.GetOrdinal("Question"));
-                        }
-                    }
-                }
-
-                // Insert into Agents
-               
-                using (var cmd = new SqlCommand(@"
-    INSERT INTO Agents (ConversationID, AgentName, ClientName, Category, PreviewQuestion, ChatStatus, AgentStatus, AgentID, UserID)
-    VALUES (@ConversationID, @AgentName, @ClientName, @Category, @PreviewQuestion, 'Active', 'available', @AgentID, @UserID)", connection))
-                {
-                    cmd.Parameters.AddWithValue("@ConversationID", model.SessionId);
-                    cmd.Parameters.AddWithValue("@AgentName", model.AgentName);
-                    cmd.Parameters.AddWithValue("@ClientName", clientName);
-                    cmd.Parameters.AddWithValue("@Category", category);
-                    cmd.Parameters.AddWithValue("@PreviewQuestion", previewQ);
-                    cmd.Parameters.AddWithValue("@AgentID", model.AgentId);
-                    cmd.Parameters.AddWithValue("@UserID", model.AgentId);
-                    await cmd.ExecuteNonQueryAsync();
-                }
+                    success = true,
+                    sessionId = model.SessionId,
+                    agent = result.AgentName,
+                    agentId = model.AgentId,
+                    slot = result.SlotNumber
+                });
             }
-            
-            return Json(new { success = true, sessionId = model.SessionId, agent = model.AgentName, agentId = model.AgentId, slot = 1 });
         }
 
         // ═══════════════════════════════════════════════════════════════════
@@ -4315,19 +4263,60 @@ public async Task<IActionResult> UpdateSellerInfo([FromBody] UpdateSellerInfoReq
             using (var connection = new SqlConnection(_connectionString))
             {
                 await connection.OpenAsync();
-                
-                using (var cmd = new SqlCommand(@"
-                    UPDATE SupportFAQs SET Status = 'Resolved' WHERE Id = @Id", connection))
+
+                using (var tx = connection.BeginTransaction(IsolationLevel.ReadCommitted))
                 {
-                    cmd.Parameters.AddWithValue("@Id", model.SessionId);
-                    await cmd.ExecuteNonQueryAsync();
-                }
-                
-                using (var cmd = new SqlCommand(@"
-                    UPDATE Agents SET ChatStatus = 'Resolved' WHERE ConversationID = @ConvId", connection))
-                {
-                    cmd.Parameters.AddWithValue("@ConvId", model.SessionId);
-                    await cmd.ExecuteNonQueryAsync();
+                    try
+                    {
+                        int? agentId = null;
+                        int slotNumber = 1;
+
+                        using (var cmd = new SqlCommand(@"
+                            SELECT TOP 1 COALESCE(AgentID, UserID) AS AgentId, ISNULL(ChatSlot, 1) AS SlotNumber
+                            FROM Agents
+                            WHERE ConversationID = @ConvId
+                            AND ChatStatus = 'Active'
+                            ORDER BY ChatID DESC", connection, tx))
+                        {
+                            cmd.Parameters.AddWithValue("@ConvId", model.SessionId);
+                            using (var reader = await cmd.ExecuteReaderAsync())
+                            {
+                                if (await reader.ReadAsync())
+                                {
+                                    agentId = reader.IsDBNull(reader.GetOrdinal("AgentId")) ? null : reader.GetInt32(reader.GetOrdinal("AgentId"));
+                                    slotNumber = reader.IsDBNull(reader.GetOrdinal("SlotNumber")) ? 1 : reader.GetInt32(reader.GetOrdinal("SlotNumber"));
+                                }
+                            }
+                        }
+
+                        using (var cmd = new SqlCommand(@"
+                            UPDATE SupportFAQs
+                            SET Status = 'Resolved', EndTime = GETDATE()
+                            WHERE Id = @Id", connection, tx))
+                        {
+                            cmd.Parameters.AddWithValue("@Id", model.SessionId);
+                            await cmd.ExecuteNonQueryAsync();
+                        }
+
+                        using (var cmd = new SqlCommand(@"
+                            UPDATE Agents
+                            SET ChatStatus = 'Resolved'
+                            WHERE ConversationID = @ConvId", connection, tx))
+                        {
+                            cmd.Parameters.AddWithValue("@ConvId", model.SessionId);
+                            await cmd.ExecuteNonQueryAsync();
+                        }
+
+                        if (agentId.HasValue)
+                            await SetChatSlotStatusAsync(connection, tx, slotNumber, agentId.Value, "Available", null, "Resolved");
+
+                        tx.Commit();
+                    }
+                    catch
+                    {
+                        tx.Rollback();
+                        throw;
+                    }
                 }
             }
             
@@ -4346,19 +4335,60 @@ public async Task<IActionResult> UpdateSellerInfo([FromBody] UpdateSellerInfoReq
             using (var connection = new SqlConnection(_connectionString))
             {
                 await connection.OpenAsync();
-                
-                using (var cmd = new SqlCommand(@"
-                    UPDATE SupportFAQs SET Status = 'Resolved' WHERE Id = @Id", connection))
+
+                using (var tx = connection.BeginTransaction(IsolationLevel.ReadCommitted))
                 {
-                    cmd.Parameters.AddWithValue("@Id", model.SessionId);
-                    await cmd.ExecuteNonQueryAsync();
-                }
-                
-                using (var cmd = new SqlCommand(@"
-                    UPDATE Agents SET ChatStatus = 'Resolved' WHERE ConversationID = @ConvId", connection))
-                {
-                    cmd.Parameters.AddWithValue("@ConvId", model.SessionId);
-                    await cmd.ExecuteNonQueryAsync();
+                    try
+                    {
+                        int? agentId = null;
+                        int slotNumber = 1;
+
+                        using (var cmd = new SqlCommand(@"
+                            SELECT TOP 1 COALESCE(AgentID, UserID) AS AgentId, ISNULL(ChatSlot, 1) AS SlotNumber
+                            FROM Agents
+                            WHERE ConversationID = @ConvId
+                            AND ChatStatus = 'Active'
+                            ORDER BY ChatID DESC", connection, tx))
+                        {
+                            cmd.Parameters.AddWithValue("@ConvId", model.SessionId);
+                            using (var reader = await cmd.ExecuteReaderAsync())
+                            {
+                                if (await reader.ReadAsync())
+                                {
+                                    agentId = reader.IsDBNull(reader.GetOrdinal("AgentId")) ? null : reader.GetInt32(reader.GetOrdinal("AgentId"));
+                                    slotNumber = reader.IsDBNull(reader.GetOrdinal("SlotNumber")) ? 1 : reader.GetInt32(reader.GetOrdinal("SlotNumber"));
+                                }
+                            }
+                        }
+
+                        using (var cmd = new SqlCommand(@"
+                            UPDATE SupportFAQs
+                            SET Status = 'Resolved', EndTime = GETDATE()
+                            WHERE Id = @Id", connection, tx))
+                        {
+                            cmd.Parameters.AddWithValue("@Id", model.SessionId);
+                            await cmd.ExecuteNonQueryAsync();
+                        }
+
+                        using (var cmd = new SqlCommand(@"
+                            UPDATE Agents
+                            SET ChatStatus = 'Resolved'
+                            WHERE ConversationID = @ConvId", connection, tx))
+                        {
+                            cmd.Parameters.AddWithValue("@ConvId", model.SessionId);
+                            await cmd.ExecuteNonQueryAsync();
+                        }
+
+                        if (agentId.HasValue)
+                            await SetChatSlotStatusAsync(connection, tx, slotNumber, agentId.Value, "Available", null, "Resolved");
+
+                        tx.Commit();
+                    }
+                    catch
+                    {
+                        tx.Rollback();
+                        throw;
+                    }
                 }
             }
             
@@ -4374,7 +4404,400 @@ public async Task<IActionResult> UpdateSellerInfo([FromBody] UpdateSellerInfoReq
         }
 
         [HttpPost]
-        public IActionResult QueueAutoAssign() => Json(new { success = true }); 
+        public async Task<IActionResult> QueueAutoAssign()
+        {
+            using (var connection = new SqlConnection(_connectionString))
+            {
+                await connection.OpenAsync();
+                var assigned = new List<object>();
+                string message = "";
+
+                for (int i = 0; i < 30; i++)
+                {
+                    var result = await AssignSessionAsync(connection, 0, 0, null, autoSelectAgent: true);
+                    if (!result.Success)
+                    {
+                        message = result.Message;
+                        break;
+                    }
+
+                    assigned.Add(new
+                    {
+                        sessionId = result.SessionId,
+                        agentId = result.AgentId,
+                        agentName = result.AgentName,
+                        slot = result.SlotNumber
+                    });
+                }
+
+                return Json(new
+                {
+                    success = true,
+                    assignedCount = assigned.Count,
+                    assignments = assigned,
+                    message = message
+                });
+            }
+        }
+
+        private static string MapAgentStatusToUi(string rawStatus)
+        {
+            return (rawStatus ?? "available").Trim().ToLowerInvariant() switch
+            {
+                "available" => "online",
+                "online" => "online",
+                "occupied" => "busy",
+                "busy" => "busy",
+                "away" => "away",
+                "break" => "away",
+                "lunch" => "away",
+                "eos" => "away",
+                "offline" => "offline",
+                _ => "online"
+            };
+        }
+
+        private static bool IsAgentAssignable(string rawStatus)
+        {
+            var status = (rawStatus ?? "available").Trim().ToLowerInvariant();
+            return status == "available" || status == "online";
+        }
+
+        private async Task EnsureChatSlotRowsAsync(SqlConnection connection, SqlTransaction? tx)
+        {
+            var insertSql = @"
+                INSERT INTO {0} (
+                    AgentId,
+                    AgentName,
+                    AgentStatus,
+                    AgentStatusLastUpdatedAt,
+                    ChatStatus,
+                    ChatStatusLastUpdatedAt,
+                    LastUpdatedAt
+                )
+                SELECT
+                    base.AgentId,
+                    COALESCE(NULLIF(latest.AgentName, ''), u.email),
+                    'Available',
+                    GETDATE(),
+                    'Waiting',
+                    GETDATE(),
+                    GETDATE()
+                FROM (
+                    SELECT DISTINCT a.AgentID AS AgentId
+                    FROM Agents a
+                    INNER JOIN Users ux ON ux.user_id = a.AgentID
+                    WHERE a.AgentID IS NOT NULL
+                    AND ux.user_type = 'Support Agent'
+                ) base
+                INNER JOIN Users u ON u.user_id = base.AgentId
+                OUTER APPLY (
+                    SELECT TOP 1 a.AgentName
+                    FROM Agents a
+                    WHERE a.AgentID = base.AgentId
+                    ORDER BY a.ChatID DESC
+                ) latest
+                WHERE NOT EXISTS (
+                    SELECT 1
+                    FROM {0} s
+                    WHERE s.AgentId = base.AgentId
+                );";
+
+            foreach (var table in new[] { "ChatSlot_1", "ChatSlot_2", "ChatSlot_3" })
+            {
+                using (var cmd = new SqlCommand(string.Format(insertSql, table), connection, tx))
+                {
+                    await cmd.ExecuteNonQueryAsync();
+                }
+            }
+        }
+
+        private async Task SetChatSlotStatusAsync(
+            SqlConnection connection,
+            SqlTransaction tx,
+            int slotNumber,
+            int agentId,
+            string agentStatus,
+            string? agentName,
+            string? chatStatus)
+        {
+            var table = slotNumber switch
+            {
+                2 => "ChatSlot_2",
+                3 => "ChatSlot_3",
+                _ => "ChatSlot_1"
+            };
+
+            using (var cmd = new SqlCommand($@"
+                UPDATE {table}
+                SET AgentStatus = @AgentStatus,
+                    AgentStatusLastUpdatedAt = GETDATE(),
+                    ChatStatus = COALESCE(@ChatStatus, ChatStatus),
+                    ChatStatusLastUpdatedAt = CASE WHEN @ChatStatus IS NULL THEN ChatStatusLastUpdatedAt ELSE GETDATE() END,
+                    AgentName = COALESCE(@AgentName, AgentName),
+                    LastUpdatedAt = GETDATE()
+                WHERE AgentId = @AgentId", connection, tx))
+            {
+                cmd.Parameters.AddWithValue("@AgentStatus", agentStatus);
+                cmd.Parameters.AddWithValue("@AgentName", (object?)agentName ?? DBNull.Value);
+                cmd.Parameters.AddWithValue("@ChatStatus", (object?)chatStatus ?? DBNull.Value);
+                cmd.Parameters.AddWithValue("@AgentId", agentId);
+                await cmd.ExecuteNonQueryAsync();
+            }
+        }
+
+        private async Task<(bool Success, string Message, int SessionId, int AgentId, string AgentName, int SlotNumber)> AssignSessionAsync(
+            SqlConnection connection,
+            int sessionId,
+            int agentId,
+            string? agentName,
+            bool autoSelectAgent)
+        {
+            using (var tx = connection.BeginTransaction(IsolationLevel.Serializable))
+            {
+                try
+                {
+                    await EnsureChatSlotRowsAsync(connection, tx);
+
+                    int targetSessionId = sessionId;
+                    string userType = "Consumer";
+                    string category = "General";
+                    string question = string.Empty;
+
+                    if (autoSelectAgent)
+                    {
+                        using (var cmd = new SqlCommand(@"
+                            SELECT TOP 1 Id, UserType, Category, Question
+                            FROM SupportFAQs WITH (UPDLOCK, HOLDLOCK, READPAST)
+                            WHERE (Status = 'Waiting' OR (Status = 'Active' AND AgentId IS NULL))
+                            ORDER BY CreatedAt ASC, Id ASC", connection, tx))
+                        {
+                            using (var reader = await cmd.ExecuteReaderAsync())
+                            {
+                                if (!await reader.ReadAsync())
+                                {
+                                    tx.Rollback();
+                                    return (false, "No waiting sessions.", 0, 0, "", 0);
+                                }
+
+                                targetSessionId = reader.GetInt32(reader.GetOrdinal("Id"));
+                                userType = reader.IsDBNull(reader.GetOrdinal("UserType")) ? "Consumer" : reader.GetString(reader.GetOrdinal("UserType"));
+                                category = reader.IsDBNull(reader.GetOrdinal("Category")) ? "General" : reader.GetString(reader.GetOrdinal("Category"));
+                                question = reader.IsDBNull(reader.GetOrdinal("Question")) ? string.Empty : reader.GetString(reader.GetOrdinal("Question"));
+                            }
+                        }
+                    }
+                    else
+                    {
+                        using (var cmd = new SqlCommand(@"
+                            SELECT Id, UserType, Category, Question
+                            FROM SupportFAQs WITH (UPDLOCK, HOLDLOCK)
+                            WHERE Id = @Id
+                            AND (Status = 'Waiting' OR (Status = 'Active' AND AgentId IS NULL))", connection, tx))
+                        {
+                            cmd.Parameters.AddWithValue("@Id", targetSessionId);
+                            using (var reader = await cmd.ExecuteReaderAsync())
+                            {
+                                if (!await reader.ReadAsync())
+                                {
+                                    tx.Rollback();
+                                    return (false, "Session is no longer waiting.", 0, 0, "", 0);
+                                }
+
+                                userType = reader.IsDBNull(reader.GetOrdinal("UserType")) ? "Consumer" : reader.GetString(reader.GetOrdinal("UserType"));
+                                category = reader.IsDBNull(reader.GetOrdinal("Category")) ? "General" : reader.GetString(reader.GetOrdinal("Category"));
+                                question = reader.IsDBNull(reader.GetOrdinal("Question")) ? string.Empty : reader.GetString(reader.GetOrdinal("Question"));
+                            }
+                        }
+                    }
+
+                    int selectedAgentId = agentId;
+                    string selectedAgentName = agentName ?? string.Empty;
+                    string selectedAgentStatus = "available";
+                    int activeCount = 0;
+
+                    if (autoSelectAgent)
+                    {
+                        using (var cmd = new SqlCommand(@"
+                            WITH AgentLoad AS (
+                                SELECT
+                                    u.user_id AS AgentId,
+                                    COALESCE(NULLIF(latest.AgentName, ''), u.email) AS AgentName,
+                                    LOWER(COALESCE(latest.AgentStatus, 'available')) AS AgentStatus,
+                                    ISNULL(activeCnt.ActiveSessions, 0) AS ActiveSessions,
+                                    ISNULL(rr.LastAssignedAt, CAST('19000101' AS datetime2)) AS LastAssignedAt
+                                FROM Users u WITH (UPDLOCK, HOLDLOCK)
+                                OUTER APPLY (
+                                    SELECT TOP 1 a.AgentName, a.AgentStatus
+                                    FROM Agents a WITH (UPDLOCK, HOLDLOCK)
+                                    WHERE COALESCE(a.AgentID, a.UserID) = u.user_id
+                                    ORDER BY a.ChatID DESC
+                                ) latest
+                                OUTER APPLY (
+                                    SELECT COUNT(1) AS ActiveSessions
+                                    FROM Agents a WITH (UPDLOCK, HOLDLOCK)
+                                    WHERE COALESCE(a.AgentID, a.UserID) = u.user_id
+                                    AND a.ChatStatus = 'Active'
+                                    AND a.ConversationID IS NOT NULL
+                                ) activeCnt
+                                OUTER APPLY (
+                                    SELECT MAX(s.ChatStatusLastUpdatedAt) AS LastAssignedAt
+                                    FROM (
+                                        SELECT ChatStatusLastUpdatedAt FROM ChatSlot_1 WHERE AgentId = u.user_id AND ChatStatus = 'Active'
+                                        UNION ALL
+                                        SELECT ChatStatusLastUpdatedAt FROM ChatSlot_2 WHERE AgentId = u.user_id AND ChatStatus = 'Active'
+                                        UNION ALL
+                                        SELECT ChatStatusLastUpdatedAt FROM ChatSlot_3 WHERE AgentId = u.user_id AND ChatStatus = 'Active'
+                                    ) s
+                                ) rr
+                                WHERE u.user_type = 'Support Agent'
+                            ),
+                            LastAssigned AS (
+                                SELECT TOP 1 AgentId AS LastAgentId
+                                FROM AgentLoad
+                                WHERE LastAssignedAt > CAST('19000101' AS datetime2)
+                                ORDER BY LastAssignedAt DESC, AgentId DESC
+                            ),
+                            Candidates AS (
+                                SELECT AgentId, AgentName, AgentStatus, ActiveSessions
+                                FROM AgentLoad
+                                WHERE AgentStatus IN ('available', 'online')
+                                AND ActiveSessions < 3
+                            )
+                            SELECT TOP 1 c.AgentId, c.AgentName, c.AgentStatus, c.ActiveSessions
+                            FROM Candidates c
+                            LEFT JOIN LastAssigned la ON 1 = 1
+                            ORDER BY
+                                CASE
+                                    WHEN la.LastAgentId IS NULL THEN 0
+                                    WHEN c.AgentId > la.LastAgentId THEN 0
+                                    ELSE 1
+                                END,
+                                c.AgentId ASC", connection, tx))
+                        {
+                            using (var reader = await cmd.ExecuteReaderAsync())
+                            {
+                                if (!await reader.ReadAsync())
+                                {
+                                    tx.Rollback();
+                                    return (false, "No available support agent with free slots.", 0, 0, "", 0);
+                                }
+
+                                selectedAgentId = reader.GetInt32(reader.GetOrdinal("AgentId"));
+                                selectedAgentName = reader.GetString(reader.GetOrdinal("AgentName"));
+                                selectedAgentStatus = reader.GetString(reader.GetOrdinal("AgentStatus"));
+                                activeCount = reader.GetInt32(reader.GetOrdinal("ActiveSessions"));
+                            }
+                        }
+                    }
+                    else
+                    {
+                        using (var cmd = new SqlCommand(@"
+                            SELECT
+                                u.user_id AS AgentId,
+                                COALESCE(NULLIF(latest.AgentName, ''), u.email) AS AgentName,
+                                LOWER(COALESCE(latest.AgentStatus, 'available')) AS AgentStatus,
+                                ISNULL(activeCnt.ActiveSessions, 0) AS ActiveSessions
+                            FROM Users u
+                            OUTER APPLY (
+                                SELECT TOP 1 a.AgentName, a.AgentStatus
+                                FROM Agents a
+                                WHERE COALESCE(a.AgentID, a.UserID) = u.user_id
+                                ORDER BY a.ChatID DESC
+                            ) latest
+                            OUTER APPLY (
+                                SELECT COUNT(1) AS ActiveSessions
+                                FROM Agents a
+                                WHERE COALESCE(a.AgentID, a.UserID) = u.user_id
+                                AND a.ChatStatus = 'Active'
+                                AND a.ConversationID IS NOT NULL
+                            ) activeCnt
+                            WHERE u.user_id = @AgentId
+                            AND u.user_type = 'Support Agent'", connection, tx))
+                        {
+                            cmd.Parameters.AddWithValue("@AgentId", selectedAgentId);
+                            using (var reader = await cmd.ExecuteReaderAsync())
+                            {
+                                if (!await reader.ReadAsync())
+                                {
+                                    tx.Rollback();
+                                    return (false, "Selected support agent was not found.", 0, 0, "", 0);
+                                }
+
+                                selectedAgentName = string.IsNullOrWhiteSpace(selectedAgentName)
+                                    ? reader.GetString(reader.GetOrdinal("AgentName"))
+                                    : selectedAgentName;
+
+                                selectedAgentStatus = reader.GetString(reader.GetOrdinal("AgentStatus"));
+                                activeCount = reader.GetInt32(reader.GetOrdinal("ActiveSessions"));
+                            }
+                        }
+                    }
+
+                    if (!IsAgentAssignable(selectedAgentStatus))
+                    {
+                        tx.Rollback();
+                        return (false, "Selected agent is not available.", 0, 0, "", 0);
+                    }
+
+                    if (activeCount >= 3)
+                    {
+                        tx.Rollback();
+                        return (false, "Selected agent has no free chat slot.", 0, 0, "", 0);
+                    }
+
+                    var slotNumber = activeCount + 1;
+                    var isSeller = userType.Equals("Seller", StringComparison.OrdinalIgnoreCase);
+                    var clientName = (isSeller ? "Seller #" : "Customer #") + targetSessionId;
+
+                    using (var cmd = new SqlCommand(@"
+                        UPDATE SupportFAQs
+                        SET Status = 'Active',
+                            StartTime = GETDATE(),
+                            AgentId = @AgentId
+                        WHERE Id = @Id
+                        AND (Status = 'Waiting' OR (Status = 'Active' AND AgentId IS NULL))", connection, tx))
+                    {
+                        cmd.Parameters.AddWithValue("@AgentId", selectedAgentId);
+                        cmd.Parameters.AddWithValue("@Id", targetSessionId);
+
+                        var updatedRows = await cmd.ExecuteNonQueryAsync();
+                        if (updatedRows <= 0)
+                        {
+                            tx.Rollback();
+                            return (false, "Session is no longer waiting.", 0, 0, "", 0);
+                        }
+                    }
+
+                    using (var cmd = new SqlCommand(@"
+                        INSERT INTO Agents
+                        (ConversationID, AgentName, ClientName, Category, PreviewQuestion, ChatStatus, AgentStatus, AgentID, UserID, ChatSlot)
+                        VALUES
+                        (@ConversationID, @AgentName, @ClientName, @Category, @PreviewQuestion, 'Active', 'available', @AgentID, @UserID, @ChatSlot)", connection, tx))
+                    {
+                        cmd.Parameters.AddWithValue("@ConversationID", targetSessionId);
+                        cmd.Parameters.AddWithValue("@AgentName", selectedAgentName);
+                        cmd.Parameters.AddWithValue("@ClientName", clientName);
+                        cmd.Parameters.AddWithValue("@Category", category);
+                        cmd.Parameters.AddWithValue("@PreviewQuestion", question);
+                        cmd.Parameters.AddWithValue("@AgentID", selectedAgentId);
+                        cmd.Parameters.AddWithValue("@UserID", selectedAgentId);
+                        cmd.Parameters.AddWithValue("@ChatSlot", slotNumber);
+                        await cmd.ExecuteNonQueryAsync();
+                    }
+
+                    await SetChatSlotStatusAsync(connection, tx, slotNumber, selectedAgentId, "Occupied", selectedAgentName, "Active");
+
+                    tx.Commit();
+                    return (true, "", targetSessionId, selectedAgentId, selectedAgentName, slotNumber);
+                }
+                catch
+                {
+                    tx.Rollback();
+                    throw;
+                }
+            }
+        }
 
         // ═══════════════════════════════════════════════════════════════════
         // FAQ ENDPOINTS

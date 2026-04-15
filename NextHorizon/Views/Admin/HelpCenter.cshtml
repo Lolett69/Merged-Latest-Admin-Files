@@ -1999,7 +1999,7 @@
 
         function startAutoAssign() {
             runAutoAssign();
-            autoAssignTimer = setInterval(runAutoAssign, 30000);
+            autoAssignTimer = setInterval(runAutoAssign, 5000);
         }
 
         function stopAutoAssign() {
@@ -2011,22 +2011,22 @@
             var waiting = SESSIONS.filter(function(s){ return s.status === 'waiting'; });
             if (!waiting.length) return;
 
-            fetch('/Admin/GetAvailableAgents')
-                .then(function(r){ return r.json(); })
-                .then(function(agents){
-                    if (!agents || !agents.length) return;
-                    var agent   = agents[0];
-                    var session = waiting[0];
-                    postJson('/Admin/QueueAssign', { sessionId: session.id, agentId: Number(agent.id)||0, agentName: agent.name })
-                        .then(function(result){
-                            if (result.success) {
-                                SESSIONS = SESSIONS.filter(function(s){ return s.id !== session.id; });
-                                renderQueue();
-                                refreshAgents();
-                                showAutoAssignToast(session, agent.name);
-                            }
-                        })
-                        .catch(function(){});
+            postJson('/Admin/QueueAutoAssign', {})
+                .then(function(result){
+                    if (!result || !result.success) return;
+
+                    if (!result.assignedCount) {
+                        if (result.message) showToast('Auto-Assign: ' + result.message);
+                        return;
+                    }
+
+                    (result.assignments || []).forEach(function(a){
+                        var session = SESSIONS.find(function(s){ return s.id === a.sessionId; }) || { id: a.sessionId };
+                        showAutoAssignToast(session, a.agentName);
+                    });
+
+                    refreshQueue();
+                    refreshAgents();
                 })
                 .catch(function(){});
         }
